@@ -1,313 +1,166 @@
 # Fractional Poro-Viscoelasticity
 
-**Tracer-based identifiability of fractional mechanical memory · Finite elements · Inverse problems · Computational verification**
+**How much can tracer concentrations reveal about the mechanical memory of a porous solid?** This repository contains the finite element solver and numerical experiments used to study that question. The solver computes deformation and fluid flow, then uses the resulting velocity to transport a passive tracer. The inverse experiments use simulated concentrations to estimate material and transport parameters.
 
-This repository contains a research implementation of a coupled fractional poro-viscoelastic and tracer-transport model. A C++20 finite-element solver built on [deal.II](https://www.dealii.org/) is connected to Python workflows for numerical verification, observation design, local identifiability, synthetic inverse experiments, and publication-quality visualization.
+[Installation](#installation) · [First experiment](#first-experiment) · [Experiment guide](#experiment-guide) · [BraTS data](#brats-data) · [Citation](#citation) · [MIT license](LICENSE)
 
-The central question is not merely whether a tracer signal *changes* with mechanical memory, but whether that change is **distinguishable from compensation by other parameters and from numerical-model discrepancy**.
+> **Companion manuscript**  
+> Giovanni Giuseppe Iacuzzo, Angela Ricciardello and Marianna Ruggieri. *Identifiability of mechanical memory from tracer measurements in fractional poro-viscoelasticity.*  
+> See Sections 2–3 for the model and identifiability criteria, Section 4 for the numerical protocols and Section 5 for the results.
 
-> [!IMPORTANT]
-> **Research software — synthetic-data studies.** The current implementation supports methodological investigations, not clinical diagnosis or patient-specific parameter estimation. The BraTS-based experiments use MRI-derived **2D geometry** with prescribed material contrasts and **synthetic tracer observations**. A full-rank Jacobian, successful optimization, or a visually accurate fit is not by itself evidence of global identifiability.
+## Where to start
 
-## Contents
+| Goal | Start with | Required inputs |
+| --- | --- | --- |
+| Check the installation | [Caputo time stepping tests](tests/test_01_caputo_l1.py) | Compiled solver |
+| See how flow affects parameter recovery | [Unit square experiment](#first-experiment) | Compiled solver and included configuration files |
+| Check convergence and balance laws | [Forward verification](#forward-verification) | Included configuration files. MRI overlay is optional. |
+| Run a simulation on an anatomical domain | [BraTS workflow](#brats-data) | Five external NIfTI volumes |
+| Compare sensor layouts and mesh resolutions | [Anatomical inverse studies](#anatomical-inverse-studies) | Meshes, sensor coordinates and reference outputs |
 
-- [Research questions](#research-questions)
-- [Mathematical model](#mathematical-model)
-- [Scientific diagnostics and selected findings](#scientific-diagnostics-and-selected-findings)
-- [Software architecture](#software-architecture)
-- [Requirements and installation](#requirements-and-installation)
-- [Running experiments](#running-experiments)
-- [Reproducibility and numerical integrity](#reproducibility-and-numerical-integrity)
-- [Data, limitations, and responsible interpretation](#data-limitations-and-responsible-interpretation)
-- [Citation and licensing](#citation-and-licensing)
+## Installation
 
-## Research questions
+The setup script was developed for **macOS on Apple Silicon**. Run the commands below from a Bash or Zsh terminal. The native solver requires a C++20 compiler and **[deal.II](https://github.com/dealii/dealii) 9.5.1 or later** built for the same architecture. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed.
 
-The software is designed to investigate four connected questions:
+Install deal.II separately, for example with [candi](https://github.com/dealii/candi). Have Micromamba, Mamba or Conda available. The [environment specification](environment.yml) supplies Python 3.11, CMake, Ninja, Eigen, pybind11 and the scientific Python dependencies.
 
-1. **Transmission of information:** Under which forcing and flow regimes does mechanical memory affect concentration-only observations through the mechanics–pressure–Darcy-flow–tracer pathway?
-2. **Parameter-specific identifiability:** How much information about the mechanical fractional order $\beta$ remains after the other unknown coefficients are allowed to compensate for it?
-3. **Observation design:** Can a sensor placement that improves the *global* condition number nevertheless be less informative about $\beta$?
-4. **Numerical discrepancy:** When are differences between forward discretizations comparable with, or larger than, the tracer response associated with a change in $\beta$?
-
-These are **protocol-dependent inverse-problem questions**. The repository does not presume that a positive flow always guarantees identifiability, that a small residual implies accurate parameter recovery, or that local sensitivity constitutes global uniqueness.
-
-## Mathematical model
-
-The dimensionless model combines quasi-static Biot poromechanics, a fractional Kelvin–Voigt contribution to the solid stress, Darcy flow, and conservative fractional tracer transport:
-
-$$
-\begin{aligned}
--\nabla\!\cdot\boldsymbol\sigma &= \mathbf f_s,\\
-\boldsymbol\sigma
-  &= E(\mathbf x)\,\mathbb C_0:\boldsymbol\varepsilon(\mathbf d)
-   + A_v\,\mathbb C_0:{}^{C}D_t^{\beta}\boldsymbol\varepsilon(\mathbf d)
-   - bp\mathbf I,\\
-\partial_t\!\left(S_p p+b\nabla\!\cdot\mathbf d\right)
-  + \nabla\!\cdot\mathbf q &= s_f,\\
-\mathbf q &= -\mathbb K_h(\mathbf x)\nabla p,\\
-\phi(\mathbf x)\,{}^{C}D_t^{\alpha}c
-  + \nabla\!\cdot\!\left(c\mathbf q-\phi(\mathbf x)D(\mathbf x)\nabla c\right)
-  &=s_c.
-\end{aligned}
-$$
-
-Here $\mathbf d$ denotes solid displacement, $p$ pore pressure, $\mathbf q$ Darcy flux, and $c$ tracer concentration. The Caputo orders $\beta$ and $\alpha$ describe **different memory mechanisms**: viscoelastic stress and tracer accumulation, respectively. The viscoelastic amplitude is $A_v=\eta_v\tau_v^{\beta}$ under the adopted constitutive convention. Regional material factors may modify $E$, $\mathbb K_h$, $D$, and $\phi$.
-
-The implemented coupling is **one-way**: mechanics and hydraulics determine the velocity driving tracer transport; the tracer does not feed back onto the mechanical subsystem. The physical interpretation and dimensional scaling of the fractional tracer law depend on its explicitly stated characteristic-time convention; see `configs/scales_and_physics.yaml` and the associated manuscript.
-
-The principal inverse parameter vector is
-
-$$
-\boldsymbol\theta=(\alpha,\beta,D,E)^{\mathsf T},
-$$
-
-with an extended six-parameter analysis that also treats $K_h$ and $A_v$ as unknowns. The observation operator samples tracer concentration at prescribed positions and times:
-
-$$
-\mathbf y=\mathcal G_{h,\mathcal S}(\boldsymbol\theta)
-+\boldsymbol\varepsilon.
-$$
-
-The index $h$ denotes the spatial/temporal discretization and $\mathcal S$ the fixed observation design. The reference values, bounds, loads, time grids, and noise conventions belong to the **individual experiment protocol** and must not be silently transferred between experiments.
-
-## Scientific diagnostics and selected findings
-
-### Conditional information about mechanical memory
-
-Let $\widetilde J=W\,\partial_{\mathbf z}\mathcal G$ be the weighted observation Jacobian with respect to **normalized parameter coordinates** $\mathbf z$. Separate the column $j_\beta$ from the remaining columns $J_{-\beta}$. The component of the $\beta$ sensitivity that cannot be reproduced, at first order, by changes in the other parameters is
-
-$$
- r_\beta=(I-P_{-\beta})j_\beta,
- \qquad
- s_{\beta\mid-\beta}=\|r_\beta\|_2,
-$$
-
-where $P_{-\beta}$ is the orthogonal projector onto the range of $J_{-\beta}$. Under the adopted independent-Gaussian, common-scale observation weighting, the corresponding local conditional information is $s_{\beta\mid-\beta}^{\,2}$.
-
-**Illustrative numerical result (regional anatomical model, 16 sensors and 5 times per design):**
-
-| Unknowns | Sensor design | Global $\kappa_2(\widetilde J)$ | $s_{\beta\mid-\beta}$ |
-|:--|:--|--:|--:|
-| $\alpha,\beta,D,E$ | Balanced | 42.85 | 0.59659 |
-| $\alpha,\beta,D,E$ | Edema-focused | 38.04 | 0.30285 |
-| $\alpha,\beta,D,E,K_h,A_v$ | Balanced | 58.67 | 0.55835 |
-| $\alpha,\beta,D,E,K_h,A_v$ | Edema-focused | 103.26 | 0.16739 |
-
-Both designs use the **same absolute reference noise scale** for this comparison. In the four-parameter case the edema-focused design improves the global condition number, yet retains only about **25.8%** of the balanced design's local conditional information on $\beta$. This is a **specific numerical finding**, not a universal ranking of sensor placements or anatomies. The six-parameter extension exposes further compensation by hydraulic and viscoelastic coefficients.
-
-Complementary diagnostics include singular values and numerical rank, finite-difference step audits, fixed-parameter cost slices, and nonlinear reoptimized profiles. A converged profile point is not automatically a global optimizer or a statistically calibrated confidence interval.
-
-### Discretization sensitivity
-
-The anatomical workflows compare distinct meshes and time grids. Experiment `20` evaluates a **shared spatial material field at quadrature points** across three nominal mesh resolutions (3, 2, and 1.5 mm), reducing the confounding effect of changing cell-wise material labels. Mesh boundaries are still approximated differently.
-
-Three resolution levels support **discrepancy comparisons**, but not a defensible claim of asymptotic convergence order for this anatomical experiment. Comparing the *norms* of a cross-mesh discrepancy and a $\beta$-induced response indicates potential confounding; it does **not** establish that the vectors align or predict a parameter bias. A directional-bias prediction validated against nonlinear cross-mesh inversions is a distinct research step.
-
-### Distinct noise protocols
-
-The nominal percentage $\eta$ is not interchangeable across all experiments:
-
-- **Synthetic square:** $\sigma=\eta_{\infty}\|\mathbf y^\dagger\|_{\infty}$.
-- **Anatomical studies:** $\sigma=\eta_{\mathrm{RMS}}\,\operatorname{RMS}(\mathbf y^\dagger_{\mathrm{balanced}})$ for the common-scale balanced/edema comparison.
-
-For a common interpretation, report $\sigma/\operatorname{RMS}(\mathbf y^\dagger)$ and, where relevant, the realized noise ratio $\|\boldsymbol\varepsilon\|_2/\|\mathbf y^\dagger\|_2$. Geometry, sampling operators, regularization, and weighting may also differ between protocols; comparisons across them are **not controlled one-factor experiments**.
-
-## Software architecture
-
-| Layer | Implementation | Responsibility |
-|:--|:--|:--|
-| Native forward model | C++20, deal.II, pybind11 | Coupled FEM assembly/solution, fractional history, diagnostics |
-| Scientific workflows | Python 3.11, NumPy, SciPy | Parameter sweeps, Jacobians, inversion, benchmarks |
-| Anatomy and meshing | nibabel, Gmsh, meshio, scikit-image | MRI-derived 2D supports, quadrilateral meshes, material maps |
-| Results and visualization | JSON/CSV/NPZ, Matplotlib | Inspectable experiment records and vector PDF figures |
-| Verification | pytest and dedicated numerical studies | Unit, integration, numerical, and protocol checks |
-
-```text
-.
-├── CMakeLists.txt                 # Native build and Python bindings
-├── Makefile                       # Convenience targets
-├── environment.yml                # Pinned Python major/minor and package constraints
-├── pyproject.toml                 # Python package metadata
-├── prepare.sh                     # Environment setup, provenance, optional build
-├── configs/                       # Physics, discretization, anatomy, benchmark protocols
-├── cpp_core/
-│   ├── include/reteco/            # Solver interfaces and numerical components
-│   ├── src/                        # FEM, memory, monitors, manufactured solutions
-│   └── bindings/                   # pybind11 interface
-├── python/reteco/
-│   ├── anatomy/                    # BraTS geometry and fixed material field
-│   ├── forward/                    # Forward evaluation and synthetic targets
-│   ├── geometry/                   # Mesh preparation
-│   ├── identifiability/            # Jacobians, SVD, profile diagnostics
-│   ├── inverse/                    # Objectives, CPSO, baselines
-│   ├── observation/                # Sampling and noise models
-│   └── visualization/              # Scientific plotting utilities
-├── experiments/                   # Numbered, independently configured campaigns
-├── scripts/                       # Focused setup, audit and anatomical runners
-├── replot/                         # Figures regenerated from archived results
-└── tests/                          # Numerical and workflow tests
-```
-
-**Generated at runtime, not included in the source snapshot:** `build/`, `artifacts/`, MRI data under `data/`, and `replot/output/` figures. The manuscript is maintained separately from this code-only snapshot; do not assume that a `paper/` directory or a completed dataset is present after cloning.
-
-## Requirements and installation
-
-The provided setup has been developed around **macOS / Apple Silicon**. Other platforms require a compatible native deal.II build and have not been asserted here to be fully tested.
-
-- Python **3.11**, a C++20 compiler, CMake, Ninja, and a Conda/Mamba-compatible environment manager.
-- **deal.II 9.5.1 or newer**, installed separately (the setup script supports a `candi` installation).
-- Eigen, pybind11, NumPy/SciPy, and the dependencies declared in `environment.yml`.
-- For anatomical workflows: Gmsh, meshio, nibabel, and the separately obtained BraTS input volumes.
-
-Clone the repository (access may be restricted during manuscript development):
+### Get the code
 
 ```bash
 git clone https://github.com/GiovanniIacuzzo/Fractional-Poro-Viscoelastic.git
 cd Fractional-Poro-Viscoelastic
 ```
 
-After installing deal.II with a compiler and architecture compatible with the intended environment:
+If you already have a checkout, open its root directory. Run all subsequent commands there.
+
+### Build and verify
+
+[prepare.sh](prepare.sh) looks for the latest installation under `~/dealii-candi/deal.II-*`. For a custom installation, set `DEAL_II_DIR` to the installation prefix containing `lib/cmake/deal.II/` before running the build.
 
 ```bash
-# The script creates .conda_env and activate_reteco.sh, then builds reteco._core.
-DEAL_II_DIR="/absolute/path/to/deal.II" ./prepare.sh --build
-
+bash prepare.sh --build
 source ./activate_reteco.sh
-python -c "import reteco._core; print('Native extension available')"
-pytest tests/ -q
+python -c "import reteco._core as core; print(core.__file__)"
+python -m pytest -q tests/test_01_caputo_l1.py
 ```
 
-If deal.II is under `~/dealii-candi/deal.II-*`, `prepare.sh` can discover it without `DEAL_II_DIR`. The script writes `artifacts/environment_provenance.json` and `artifacts/conda_lock.json` for local provenance tracking. After editing C++ sources, rebuild the extension:
+The import prints the path to the compiled extension. The tests check convergence, the backward Euler limit and the derivative of a constant. Run `source ./activate_reteco.sh` again in each new terminal session.
+
+<details>
+<summary>Build options and troubleshooting</summary>
+
+- **deal.II discovery fails.** Check the installation prefix, compiler and architecture. The setup script checks for version 9.5.1 even though [CMakeLists.txt](CMakeLists.txt) specifies 9.5.0.
+- **Python cannot import the extension.** Run the build with `--build`, then source the activation script. Running the setup script without this flag only prepares the environment and checks deal.II.
+- **Linux installations.** Install a native environment manager first. The automatic Micromamba download in the setup script selects a macOS binary.
+- **After editing C++ sources**, run `cmake --build build --parallel`. To run the full [test suite](tests/), use `python -m pytest tests/`.
+
+</details>
+
+## First experiment
+
+Start with the unit square. This experiment needs no MRI data. It compares two loading conditions using the same 36 sensors and five observation times. The four unknowns are the transport order, mechanical order, diffusivity and elastic modulus.
 
 ```bash
-cmake --build build --parallel
+python experiments/02_run_identifiability_study.py \
+  --output-dir artifacts/02_identifiability \
+  --eps-step 1e-4
 ```
 
-A native extension built for another system or an earlier source revision is not a substitute for rebuilding; in particular, the `.so` bundled in a local macOS snapshot is not portable.
+Read the final JSON summary in the terminal. The manuscript reports the following comparison for the reference setup.
 
-## Running experiments
+| Summary field | Reference value | Interpretation |
+| --- | ---: | --- |
+| `zero_flow_rank` | 2 | Only the two transport parameters affect tracer concentrations. |
+| `active_flow_rank` | 4 | All four parameter sensitivities are locally independent. |
 
-All commands below are executed from the repository root after `source ./activate_reteco.sh`. Some studies depend on previous artifacts or BraTS meshes and **will fail explicitly if their inputs are missing**. Use `python <script> --help` to inspect the full protocol before allocating significant compute time.
+Full rank alone does not guarantee precise estimates. Inspect `active_flow_condition_number` alongside the rank to assess how strongly the observations distinguish the parameter directions.
 
-### 1 — Forward verification
+The [experiment script](experiments/02_run_identifiability_study.py) writes `identifiability_report.json`, `jacobians_and_slices.npz` and Jacobian CSV files under `artifacts/02_identifiability/`. The [synthetic protocol](configs/twin_experiment_synthetic.yaml) defines the grids, loading and observations. The [physical configuration](configs/scales_and_physics.yaml) defines scales and material parameters.
+
+For nonlinear profiles, rerun the command with `--profiles` and a separate output directory. Each profile point refits the remaining parameters and requires additional forward solves. Inspect `non_converged_profile_points` before interpreting the curves.
+
+## Experiment guide
+
+### Forward verification
 
 ```bash
 python experiments/01_run_forward_verification.py
 ```
 
-Manufactured solutions, fractional-memory checks, balance diagnostics, and refinement studies are provided by the numbered experiments and `tests/` suite. Passing a selected test is evidence for that test configuration, not a global convergence theorem.
+Open `artifacts/01_forward_verification/forward_verification_summary.json`. Compare errors across refinement levels using the [manufactured solution settings](configs/mms_benchmark.yaml). Under `energy_and_mass_verification`, inspect the discrete identity error, the work residual under time refinement and the relative tracer mass drift. The [verification script](experiments/01_run_forward_verification.py) also checks for optional BraTS images.
 
-### 2 — Synthetic-square identifiability
+### From verification to parameter estimation
 
-```bash
-python experiments/02_run_identifiability_study.py \
-  --output-dir artifacts/02_identifiability \
-  --eps-step 1e-4 \
-  --profiles
+The numbers identify studies. Choose the script for the question of interest. Two scripts share the prefix `02`, so use the full filename.
+
+| Question | Entry points |
+| --- | --- |
+| How do forcing and noise affect recovery? | [Forcing check](experiments/03b_validate_twin_forcing.py) · [Noise-free multistart](experiments/03a_run_twin_noise_free_multistart.py) · [Robustness](experiments/11_run_final_twin_robustness.py) |
+| How do regularization and discretization affect the estimated mechanical order? | [Objective diagnostics](experiments/04_run_objective_and_lambda_diagnostics.py) · [Profiles](experiments/09_beta_profile_analysis.py) · [Mesh sensitivity](experiments/10_beta_mesh_sensitivity.py) |
+| How sensitive is the fit to the optimizer? | [Budget](experiments/06_cpso_budget_diagnostic.py) · [Random seeds](experiments/07_cpso_multiseed_variability.py) · [Optimizer comparison](experiments/12_run_optimizer_benchmark.py) |
+| How do flow intensity and the two memory terms affect the observations? | [Flow sensitivity](experiments/13_run_reviewer_identifiability_extensions.py) · [Inverse controls](experiments/14_run_reviewer_inverse_controls.py) · [Model variants](experiments/15_run_fractional_model_variants.py) |
+
+See [all experiment scripts](experiments/) for the full set of studies and [configuration files](configs/) for the available protocols.
+
+## BraTS data
+
+The anatomical example uses **BraTS20_Training_001** from the [BraTS 2020 benchmark](https://www.med.upenn.edu/cbica/brats2020/data.html). Obtain the images and segmentation under the dataset's access terms. The repository excludes the original volumes. MRI supplies the geometry and tissue labels. All tracer measurements are simulated.
+
+Place these five uncompressed files directly in `data/01_raw/`, as specified in the [anatomical configuration](configs/brats_anatomical_forward.yaml).
+
+```text
+data/01_raw/
+├── BraTS20_Training_001_t1.nii
+├── BraTS20_Training_001_t1ce.nii
+├── BraTS20_Training_001_t2.nii
+├── BraTS20_Training_001_flair.nii
+└── BraTS20_Training_001_seg.nii
 ```
 
-This produces Jacobian/SVD diagnostics, one-at-a-time sections, and—when `--profiles` is specified—reoptimized objective profiles. The profile option performs substantially more forward evaluations than the basic SVD analysis.
-
-### 3 — MRI-derived anatomical forward problem
-
-After obtaining the externally licensed BraTS volumes specified in `configs/brats_anatomical_forward.yaml`:
+Run the [anatomical forward experiment](experiments/02_run_anatomical_forward.py) to generate the geometry report, mesh study and forward results.
 
 ```bash
-python scripts/run_brats_anatomical_pipeline.py \
+python experiments/02_run_anatomical_forward.py \
   --config configs/brats_anatomical_forward.yaml
-
-python scripts/run_anatomical_forward_simulation.py \
-  --config configs/brats_anatomical_forward.yaml
 ```
 
-The geometry report and mesh quality checks should be inspected before anatomical inverse studies. MRI segmentation determines geometry and prescribed material contrasts; it does **not** supply observed tracer time series or calibrated patient-specific material coefficients.
+In `artifacts/02_anatomical_forward_clinical/`, review `geometry_quality_report.json` and check `all_mandatory_checks_passed` in `anatomical_forward_experiment_summary.json` before using the meshes downstream.
 
-### 4 — Anatomical inverse and robustness campaigns
+### Anatomical inverse studies
 
-The numbered workflows support distinct scientific tasks:
+**Additional inputs are required.** Experiment 16 reads a predefined balanced sensor layout from `artifacts/16_regional_identifiability_pilot/sensor_points.json`. This pilot file is absent from the source distribution. For a new design, pass `--sensor-spec` with a JSON file whose `sensor_points` field contains an array of coordinate pairs in the computational domain. Reproducing the manuscript's exact comparison requires the original coordinates.
 
-| Experiments | Focus |
-|:--|:--|
-| `03`–`12` | Synthetic inverse recovery, objective diagnostics, CPSO and baseline sensitivity, $\beta$ profiles, mesh sensitivity |
-| `13`–`15` | Flow-excitation identifiability, inverse controls, fractional-model variants |
-| `16` | Anatomical Jacobians, four-/six-parameter identifiability, sensor designs |
-| `17` | Nonlinear $\beta$ profiles with other parameters reoptimized |
-| `18` | Cross-discretization synthetic targets and FEM inverse controls (cell-assigned material protocol) |
-| `19` | Noise-dependent nonlinear FEM Monte Carlo with multistart and restart support |
-| `20` | Three-level anatomical forward comparison using one shared quadrature-point material field |
+| Study | Purpose and prerequisites |
+| --- | --- |
+| [16 · Sensor design](experiments/16_run_anatomical_inverse_identifiability.py) | Compare balanced and edema-focused sensors using the reference mesh, geometry report, [material settings](configs/brats_region_materials_phaseBC.yaml) and balanced layout. |
+| [17 · Nonlinear profiles](experiments/17_run_anatomical_beta_profiles.py) | Refit the other parameters at fixed mechanical order using the anatomical reference design. |
+| [18 · Mesh dependence](experiments/18_run_anatomical_mesh_independent_inverse.py) | Generate and fit observations on different discretizations with cellwise material assignments. |
+| [19 · Noise study](experiments/19_run_anatomical_noise_monte_carlo.py) | Run repeated inversions. Use a fresh output directory for a new campaign. Resume only with a matching manifest. |
+| [20 · Fixed material field](experiments/20_run_anatomical_fixed_material_crossmesh.py) | Compare forward predictions across three meshes with a shared material field. Use `--mode field` before `--mode run`. |
 
-For example, an **existing** experiment `19` run can be resumed only with the *exact* configuration recorded in its `manifest.json`:
+Experiments 19 and 20 look for reference outputs in `artifacts/16_anatomical_fd_refinement/` by default. Experiment 16 writes to `artifacts/16_anatomical_svd_pilot/` by default. Set `--phase16-reference` to the compatible reference directory for your run. Check input paths and numerical settings before starting a campaign.
 
-```bash
-python experiments/19_run_anatomical_noise_monte_carlo.py \
-  --out-dir artifacts/19_montecarlo_extended \
-  --resume \
-  --max-new-replicates 0 \
-  --design balanced \
-  --noise-fractions 0.001 0.005 0.01 0.05 \
-  --replicates 8 --starts 2 --max-nfev 30 \
-  --fd-step 0.0005 --jac forward --seed 20261111
-```
+## Code and reproducibility
 
-This is a **continuation example, not a fresh-run command**. It requires the original input files, matching native code/configuration hashes, and a preexisting manifest. For a new campaign use a new `--out-dir` without `--resume`, choose the sampling budget in advance, and preserve all attempted replicas (including unsuccessful ones). Do not merge independent campaigns solely because they share a random seed.
+| Location | Contents |
+| --- | --- |
+| [C++ solver](cpp_core/src/) and [Python bindings](cpp_core/bindings/pybind_module.cpp) | Finite element assembly, fractional time stepping, transport and balance diagnostics |
+| [Python package](python/reteco/) | [Forward solves](python/reteco/forward/), [observation operators](python/reteco/observation/), [sensitivity analysis](python/reteco/identifiability/) and [inverse solvers](python/reteco/inverse/) |
+| [Figure scripts](replot/) | Regeneration of figures from saved numerical outputs |
+| [Tests](tests/) | Checks for numerical kernels, observation operators and experiment protocols |
 
-Experiment `20` exposes separate material-field generation and FEM evaluation stages:
+The build records package versions in `artifacts/conda_lock.json` and system information in `artifacts/environment_provenance.json`. Keep these files with the exact command, YAML inputs, random seeds and output directory for each run. Record the current revision with `git rev-parse HEAD`.
 
-```bash
-python experiments/20_run_anatomical_fixed_material_crossmesh.py --mode field
-python experiments/20_run_anatomical_fixed_material_crossmesh.py --mode run
-```
+Generated results are excluded from Git. Once the corresponding outputs exist, run the [figure driver](replot/run_all_replots.py) with `python replot/run_all_replots.py`. For a single study, use the relevant script in [replot](replot/) and check its expected input paths first.
 
-It requires the frozen anatomical reference, segmentation, and three meshes. It is a forward discrepancy study—not yet a completed nonlinear cross-mesh **inverse** validation with the same continuous material field.
+## Citation
 
-### Regenerating figures
+When reporting results, cite the companion manuscript listed above and identify the software revision used. The following citation identifies the code revision used to prepare this guide. If you use another revision, update the commit link accordingly.
 
-```bash
-python replot/run_all_replots.py
-```
+> Iacuzzo, G. G. *Fractional Poro-Viscoelasticity* [Computer software]. GitHub. [Source at commit `a43f829`](https://github.com/GiovanniIacuzzo/Fractional-Poro-Viscoelastic/tree/a43f829c9724e27714ebce613c194be48b9c5022).
 
-`replot/` reconstructs vector PDFs and high-resolution PNGs from saved experiment data without rerunning FEM solves. The master command expects the relevant artifacts; missing inputs cause an error rather than fabricated plots. Before manuscript use, verify figure provenance and check that plots generated from older artifacts have been refreshed after any solver/configuration change.
+For anatomical studies, also follow the [BraTS citation instructions](https://www.med.upenn.edu/cbica/brats2020/data.html).
 
-## Reproducibility and numerical integrity
+## License
 
-A result should be traceable to **its code revision, numerical protocol, inputs, and solver diagnostics**, not only to a figure.
-
-For every reported experiment, retain:
-
-1. **Source identity:** Git commit SHA, compiler/deal.II/Python versions, and any changes to the native extension.
-2. **Protocol:** full YAML/CLI settings, target and inverse discretizations, material representation, sensor coordinates, observation times, normalization, weighting, regularization, parameter bounds, and random seeds.
-3. **Data identity:** hashes or frozen copies of input meshes, material fields, target observations, and any external anatomical source used.
-4. **Execution evidence:** complete logs; solver statuses, budgets, gradient/optimality diagnostics where available; attempted, failed and convergent replicate counts.
-5. **Machine-readable outputs:** the JSON, CSV, and NPZ reports used to derive each table or figure.
-
-Where provided by a workflow, `manifest.json` and `--resume` protect against mixing incompatible campaigns. Do not manually overwrite old result directories or silently relabel values when the source protocol has changed.
-
-**Interpretation rules:**
-
-- *Numerical rank* is relative to a declared threshold, parameter normalization and observation operator.
-- *Local identifiability* is not equivalent to *global identifiability*.
-- *Optimizer termination* does not certify global optimality or reliable parameter recovery.
-- *Three-level mesh fits* do not establish an asymptotic order when geometry and error sources are not controlled.
-- *A discrepancy magnitude* alone does not show that model error lies in the conditional $\beta$-sensitivity direction.
-- *Monte Carlo estimates* should state their sample size, convergence selection, and uncertainty; small pilots do not establish precise failure rates.
-
-## Data, limitations, and responsible interpretation
-
-**BraTS data.** MRI modalities and segmentations are obtained separately from the original provider, subject to the dataset's terms. They are **not redistributed here**. Avoid committing medical images or derived files that might violate their access or privacy conditions.
-
-**Scope.** The anatomical cases are two-dimensional computational proxies. Material contrasts, loads, tracer concentrations, and observation noise are prescribed for controlled experiments; they are not clinical measurements. Physical coefficients in exploratory numerical regimes should not be presented as validated brain-tissue estimates.
-
-**Open research steps.** Directional prediction and nonlinear validation of mesh-induced $\beta$ bias using a common physical material field, broader observation-design validation, and larger noise ensembles are separate from the completed local sensitivity analyses. They should be reported as completed results only after the underlying simulations and numerical audits are archived.
-
-## Citation and licensing
-
-**Citation.** The associated manuscript is under revision. Please cite a **versioned public manuscript and/or archived software release once available**, along with the exact repository commit used. No publication DOI or archival release identifier is claimed here.
-
-**Software license.** The supplied source snapshot did not include a `LICENSE` file. An explicit software license should be added before public release; absent such a file, this README does not grant rights to reuse or redistribute the code. Licenses for third-party libraries and BraTS data are independent of any future software license.
-
----
-
-**Research implementation:** Giovanni Giuseppe Iacuzzo  
-**Field:** Fractional poromechanics, inverse problems, numerical analysis, and scientific computing  
-**Repository:** [Fractional-Poro-Viscoelastic](https://github.com/GiovanniIacuzzo/Fractional-Poro-Viscoelastic)
+Copyright © 2026 Giovanni Giuseppe Iacuzzo. The software is distributed under the [MIT License](LICENSE). Include the copyright and permission notices in copies or substantial portions of the software. The software is provided without warranty. BraTS data are subject to their own terms.
